@@ -1,0 +1,1222 @@
+ai-ids-ips-system/
+│
+├── backend/
+│   ├── app/
+│   │   ├── __init__.py
+│   │   ├── main.py
+│   │   ├── config.py
+│   │   ├── api/
+│   │   │   ├── __init__.py
+│   │   │   ├── routes.py
+│   │   │   └── middleware.py
+│   │   ├── models/
+│   │   │   ├── __init__.py
+│   │   │   ├── database.py
+│   │   │   └── schemas.py
+│   │   ├── services/
+│   │   │   ├── __init__.py
+│   │   │   ├── packet_capture.py
+│   │   │   ├── preprocessing.py
+│   │   │   ├── detection_engine.py
+│   │   │   ├── alert_system.py
+│   │   │   └── threat_db.py
+│   │   └── core/
+│   │       ├── __init__.py
+│   │       └── security.py
+│   ├── requirements.txt
+│   ├── Dockerfile
+│   └── README.md
+│
+├── frontend/
+│   ├── src/
+│   │   ├── components/
+│   │   │   ├── Dashboard.jsx
+│   │   │   ├── Alerts.jsx
+│   │   │   ├── TrafficMonitor.jsx
+│   │   │   └── Layout.jsx
+│   │   ├── pages/
+│   │   │   ├── Index.jsx
+│   │   │   └── Settings.jsx
+│   │   ├── App.jsx
+│   │   ├── index.css
+│   │   └── main.jsx
+│   ├── package.json
+│   ├── vite.config.js
+│   └── README.md
+│
+├── ml_models/
+│   ├── trained_model.h5
+│   ├── scaler.pkl
+│   └── model_training.ipynb
+│
+├── data/
+│   ├── raw/
+│   │   └── cicids2017_sample.csv
+│   └── processed/
+│       └── processed_data.csv
+│
+├── docker-compose.yml
+└── README.md
+
+### 🛠️ خطة التنفيذ التفصيلية والكود
+
+#### المرحلة 1: الإعداد وجمع البيانات (Packet Capture)
+
+**التقنية:** Python, Scapy
+
+**الملف:** `backend/app/services/packet_capture.py`
+
+```python
+# backend/app/services/packet_capture.py
+from scapy.all import sniff, IP, TCP, UDP, Raw
+import pandas as pd
+import time
+import threading
+
+class PacketCapture:
+    def __init__(self, interface="eth0", count=100, timeout=10):
+        self.interface = interface
+        self.count = count
+        self.timeout = timeout
+        self.packets = []
+        self._stop_event = threading.Event()
+
+    def _packet_handler(self, packet):
+        if self._stop_event.is_set():
+            return
+
+        # استخراج الميزات الأساسية
+        features = self._extract_features(packet)
+        if features:
+            self.packets.append(features)
+            print(f"Captured packet: {features['Source IP']} -> {features['Destination IP']}")
+
+    def _extract_features(self, packet):
+        features = {
+            'Timestamp': time.time(),
+            'Length': len(packet),
+            'Protocol': None,
+            'Source IP': None,
+            'Destination IP': None,
+            'Source Port': None,
+            'Destination Port': None,
+            'Payload Size': 0,
+        }
+
+        if IP in packet:
+            features['Source IP'] = packet[IP].src
+            features['Destination IP'] = packet[IP].dst
+            features['Protocol'] = packet[IP].proto
+
+            if TCP in packet:
+                features['Protocol'] = 'TCP'
+                features['Source Port'] = packet[TCP].sport
+                features['Destination Port'] = packet[TCP].dport
+            elif UDP in packet:
+                features['Protocol'] = 'UDP'
+                features['Source Port'] = packet[UDP].sport
+                features['Destination Port'] = packet[UDP].dport
+
+            if Raw in packet:
+                features['Payload Size'] = len(packet[Raw].load)
+
+            return features
+        return None
+
+    def start_capture(self):
+        print(f"Starting packet capture on interface {self.interface} for {self.timeout} seconds...")
+        self.packets = []
+        self._stop_event.clear()
+        
+        # استخدام thread لـ sniff لتجنب حظر main thread
+        sniff_thread = threading.Thread(
+            target=sniff, 
+            kwargs={
+                'iface': self.interface, 
+                'prn': self._packet_handler, 
+                'timeout': self.timeout,
+                'stop_filter': lambda x: self._stop_event.is_set()
+            }
+        )
+        sniff_thread.start()
+        sniff_thread.join() # الانتظار حتى انتهاء الـ timeout
+
+        print(f"Capture finished. Total packets: {len(self.packets)}")
+        return pd.DataFrame(self.packets)
+
+    def stop_capture(self):
+        self._stop_event.set()
+        print("Packet capture stopped.")
+
+# مثال للاستخدام (للتجربة فقط، سيتم استدعاؤه من main.py)
+if __name__ == "__main__":
+    # قد تحتاج إلى تشغيل هذا بامتيازات الجذر (sudo)
+    # cap = PacketCapture(interface="lo", count=5, timeout=5)
+    # df = cap.start_capture()
+    # print(df.head())
+    pass
+```
+
+#### المرحلة 2: المعالجة المسبقة وهندسة الميزات (Preprocessing)
+
+**التقنية:** Python, Pandas, Scikit-learn
+
+**الملف:** `backend/app/services/preprocessing.py`
+
+```python
+# backend/app/services/preprocessing.py
+import pandas as pd
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler, LabelEncoder
+import numpy as np
+import joblib
+import os
+
+class Preprocessor:
+    def __init__(self, scaler_path='ml_models/scaler.pkl'):
+        self.scaler_path = scaler_path
+        self.scaler = None
+        self.label_encoder = LabelEncoder()
+        self._load_scaler()
+
+    def _load_scaler(self):
+        if os.path.exists(self.scaler_path):
+            self.scaler = joblib.load(self.scaler_path)
+            print(f"Loaded scaler from {self.scaler_path}")
+        else:
+            print("Scaler not found. Will be fitted and saved during training.")
+
+    def _save_scaler(self, scaler):
+        os.makedirs(os.path.dirname(self.scaler_path), exist_ok=True)
+        joblib.dump(scaler, self.scaler_path)
+        print(f"Saved scaler to {self.scaler_path}")
+
+    def load_data(self, file_path):
+        """تحميل مجموعة البيانات (مثال: CIC-IDS-2017)"""
+        # يجب أن يتم تنظيف أسماء الأعمدة مسبقًا
+        df = pd.read_csv(file_path)
+        # تنظيف أسماء الأعمدة (إزالة المسافات والرموز الخاصة)
+        df.columns = [col.strip().replace(' ', '_').replace('/', '_') for col in df.columns]
+        return df
+
+    def feature_engineering(self, df):
+        """هندسة الميزات الأساسية"""
+        # مثال على هندسة الميزات: تحويل البروتوكول إلى رقمي
+        if 'Protocol' in df.columns:
+            df['Protocol_Encoded'] = df['Protocol'].astype('category').cat.codes
+            df = df.drop('Protocol', axis=1, errors='ignore')
+        
+        # تحويل IP إلى رقمي (قد يكون معقدًا، نستخدم ترميز بسيط هنا)
+        for col in ['Source_IP', 'Destination_IP']:
+            if col in df.columns:
+                df[col + '_Encoded'] = df[col].astype('category').cat.codes
+                df = df.drop(col, axis=1, errors='ignore')
+
+        # التعامل مع اللانهايات والقيم المفقودة
+        df.replace([np.inf, -np.inf], np.nan, inplace=True)
+        df.fillna(0, inplace=True)
+        
+        return df
+
+    def preprocess_for_training(self, df, target_column='Label'):
+        """المعالجة المسبقة لتدريب النموذج"""
+        df = self.feature_engineering(df.copy())
+        
+        # فصل الميزات عن الهدف
+        X = df.drop(target_column, axis=1, errors='ignore')
+        y = df[target_column]
+        
+        # ترميز المتغير الهدف
+        y_encoded = self.label_encoder.fit_transform(y)
+        
+        # تحديد الأعمدة الرقمية للقياس
+        numeric_cols = X.select_dtypes(include=np.number).columns
+        X_numeric = X[numeric_cols]
+        
+        # قياس البيانات (Scaling)
+        self.scaler = StandardScaler()
+        X_scaled = self.scaler.fit_transform(X_numeric)
+        X[numeric_cols] = X_scaled
+        
+        # حفظ الـ scaler
+        self._save_scaler(self.scaler)
+        
+        return X, y_encoded, self.label_encoder.classes_
+
+    def preprocess_for_prediction(self, df):
+        """المعالجة المسبقة لحزمة واحدة أو مجموعة حزم للتنبؤ"""
+        if self.scaler is None:
+            raise ValueError("Scaler not loaded. Must train the model first or load a pre-trained scaler.")
+            
+        df = self.feature_engineering(df.copy())
+        
+        # تحديد الأعمدة الرقمية للقياس
+        numeric_cols = df.select_dtypes(include=np.number).columns
+        X_numeric = df[numeric_cols]
+        
+        # تطبيق الـ scaler
+        X_scaled = self.scaler.transform(X_numeric)
+        df[numeric_cols] = X_scaled
+        
+        return df
+
+# مثال للاستخدام (للتجربة فقط)
+if __name__ == "__main__":
+    # يجب أن يكون لديك ملف بيانات هنا
+    # try:
+    #     preprocessor = Preprocessor()
+    #     df = preprocessor.load_data('data/raw/cicids2017_sample.csv')
+    #     X, y, classes = preprocessor.preprocess_for_training(df)
+    #     print(X.head())
+    #     print(classes)
+    # except FileNotFoundError:
+    #     print("Sample data file not found. Skipping preprocessing example.")
+    pass
+```
+
+#### المرحلة 3: تطوير وتدريب نماذج ML/DL (Detection Engine)
+
+**التقنية:** Python, TensorFlow/Keras, Scikit-learn
+
+**الملف:** `backend/app/services/detection_engine.py`
+
+```python
+# backend/app/services/detection_engine.py
+import tensorflow as tf
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import Dense, Dropout
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import classification_report, confusion_matrix
+from backend.app.services.preprocessing import Preprocessor
+import numpy as np
+import os
+
+class DetectionEngine:
+    def __init__(self, model_path='ml_models/trained_model.h5', preprocessor=None):
+        self.model_path = model_path
+        self.model = None
+        self.preprocessor = preprocessor if preprocessor else Preprocessor()
+        self.classes = None
+        self._load_model()
+
+    def _load_model(self):
+        if os.path.exists(self.model_path):
+            self.model = tf.keras.models.load_model(self.model_path)
+            print(f"Loaded model from {self.model_path}")
+        else:
+            print("Model not found. Will be trained and saved.")
+
+    def _build_dl_model(self, input_shape, num_classes):
+        """بناء نموذج شبكة عصبية عميقة (Deep Learning)"""
+        model = Sequential([
+            Dense(128, activation='relu', input_shape=(input_shape,)),
+            Dropout(0.2),
+            Dense(64, activation='relu'),
+            Dropout(0.2),
+            Dense(num_classes, activation='softmax')
+        ])
+        model.compile(optimizer='adam',
+                      loss='sparse_categorical_crossentropy',
+                      metrics=['accuracy'])
+        return model
+
+    def train_model(self, data_path='data/raw/cicids2017_sample.csv', target_column='Label'):
+        """تدريب النموذج وحفظه"""
+        print("Starting model training...")
+        
+        # 1. تحميل ومعالجة البيانات
+        df = self.preprocessor.load_data(data_path)
+        X, y_encoded, self.classes = self.preprocessor.preprocess_for_training(df, target_column)
+        
+        # 2. تقسيم البيانات
+        X_train, X_test, y_train, y_test = train_test_split(X.values, y_encoded, test_size=0.2, random_state=42)
+        
+        # 3. بناء وتدريب النموذج
+        input_shape = X_train.shape[1]
+        num_classes = len(self.classes)
+        self.model = self._build_dl_model(input_shape, num_classes)
+        
+        history = self.model.fit(X_train, y_train, epochs=10, batch_size=32, validation_split=0.1, verbose=0)
+        
+        # 4. تقييم النموذج
+        loss, accuracy = self.model.evaluate(X_test, y_test, verbose=0)
+        print(f"Test Accuracy: {accuracy*100:.2f}%")
+        
+        # 5. حفظ النموذج
+        os.makedirs(os.path.dirname(self.model_path), exist_ok=True)
+        self.model.save(self.model_path)
+        print(f"Model saved to {self.model_path}")
+        
+        # تقرير التصنيف
+        y_pred = np.argmax(self.model.predict(X_test, verbose=0), axis=1)
+        print("\nClassification Report:")
+        print(classification_report(y_test, y_pred, target_names=self.classes))
+        
+        return accuracy
+
+    def predict(self, packet_df):
+        """التنبؤ بنوع الهجوم لحزمة واحدة أو مجموعة حزم"""
+        if self.model is None:
+            raise ValueError("Model not loaded. Must train the model first or load a pre-trained model.")
+            
+        # 1. المعالجة المسبقة
+        X_processed = self.preprocessor.preprocess_for_prediction(packet_df)
+        
+        # 2. التنبؤ
+        predictions = self.model.predict(X_processed.values, verbose=0)
+        predicted_classes_indices = np.argmax(predictions, axis=1)
+        
+        # 3. فك ترميز التنبؤات
+        if self.classes is None:
+            # محاولة تحميل الفئات من الـ preprocessor إذا لم تكن محملة
+            # هذا يتطلب أن يكون الـ preprocessor قد تم تدريبه مسبقًا
+            # في بيئة الإنتاج، يجب أن يتم حفظ وتحميل الـ classes بشكل منفصل
+            # لغرض هذا المثال، سنفترض أننا نعرف الفئات أو سنستخدم مؤشرات
+            return predicted_classes_indices
+        
+        predicted_classes = [self.classes[i] for i in predicted_classes_indices]
+        
+        return predicted_classes
+
+# مثال للاستخدام (للتجربة فقط)
+if __name__ == "__main__":
+    # engine = DetectionEngine()
+    # engine.train_model()
+    pass
+```
+
+#### المرحلة 4: الواجهة الخلفية (FastAPI)
+
+**التقنية:** Python, FastAPI
+
+**الملف:** `backend/app/main.py`
+
+```python
+# backend/app/main.py
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+import pandas as pd
+import json
+import threading
+import time
+
+from backend.app.services.packet_capture import PacketCapture
+from backend.app.services.detection_engine import DetectionEngine
+from backend.app.services.alert_system import AlertSystem
+from backend.app.services.threat_db import ThreatDatabase
+from backend.app.models.schemas import Packet, Alert
+
+# تهيئة الخدمات
+# يجب أن يتم تهيئة هذه الخدمات مرة واحدة
+try:
+    detection_engine = DetectionEngine()
+    # يجب أن يتم تدريب النموذج مرة واحدة قبل التشغيل
+    # detection_engine.train_model() 
+except Exception as e:
+    print(f"Error initializing DetectionEngine: {e}")
+    # يمكن أن يحدث هذا إذا لم يتم تدريب النموذج بعد
+    pass 
+
+alert_system = AlertSystem()
+threat_db = ThreatDatabase()
+packet_capture = PacketCapture(interface="eth0", timeout=5) # تغيير الواجهة حسب الحاجة
+
+app = FastAPI(
+    title="AI IDS/IPS System API",
+    description="API for real-time network traffic analysis and threat detection.",
+    version="1.0.0",
+)
+
+# إعداد CORS للسماح للواجهة الأمامية بالوصول
+origins = [
+    "http://localhost",
+    "http://localhost:3000", # منفذ React الافتراضي
+]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+@app.get("/")
+def read_root():
+    return {"message": "Welcome to the AI IDS/IPS System API"}
+
+@app.post("/api/v1/capture")
+def start_capture_endpoint(capture_time: int = 5):
+    """بدء التقاط الحزم لمدة محددة"""
+    packet_capture.timeout = capture_time
+    
+    # تشغيل الالتقاط في thread منفصل لتجنب حظر API
+    def capture_and_process():
+        df = packet_capture.start_capture()
+        if not df.empty:
+            # تحويل DataFrame إلى قائمة من القواميس
+            packets_list = df.to_dict('records')
+            
+            # التنبؤ
+            try:
+                predictions = detection_engine.predict(df)
+            except ValueError as e:
+                print(f"Prediction error: {e}")
+                predictions = ["Unknown"] * len(df)
+            
+            # معالجة التنبؤات
+            for packet_data, prediction in zip(packets_list, predictions):
+                if prediction != "Benign": # افتراض أن "Benign" هو حركة المرور العادية
+                    alert_data = Alert(
+                        timestamp=packet_data['Timestamp'],
+                        source_ip=packet_data['Source IP'],
+                        destination_ip=packet_data['Destination IP'],
+                        threat_type=prediction,
+                        severity="High" if prediction in ["DoS", "Brute Force"] else "Medium",
+                        details=json.dumps(packet_data)
+                    )
+                    threat_db.save_alert(alert_data)
+                    alert_system.send_alert(alert_data)
+            
+            print(f"Processed {len(df)} packets.")
+        else:
+            print("No packets captured.")
+
+    threading.Thread(target=capture_and_process).start()
+    
+    return {"message": f"Packet capture started for {capture_time} seconds. Processing in background."}
+
+@app.get("/api/v1/alerts")
+def get_alerts():
+    """جلب آخر التنبيهات"""
+    alerts = threat_db.get_alerts()
+    return alerts
+
+@app.get("/api/v1/stats")
+def get_stats():
+    """جلب إحصائيات النظام"""
+    stats = threat_db.get_stats()
+    return stats
+
+# تشغيل الخادم (للتجربة المحلية)
+# if __name__ == "__main__":
+#     import uvicorn
+#     uvicorn.run(app, host="0.0.0.0", port=8000)
+```
+
+**الملف:** `backend/app/models/schemas.py`
+
+```python
+# backend/app/models/schemas.py
+from pydantic import BaseModel
+from typing import Optional
+
+class Packet(BaseModel):
+    timestamp: float
+    length: int
+    protocol: Optional[str]
+    source_ip: str
+    destination_ip: str
+    source_port: Optional[int]
+    destination_port: Optional[int]
+    payload_size: int
+
+class Alert(BaseModel):
+    timestamp: float
+    source_ip: str
+    destination_ip: str
+    threat_type: str
+    severity: str
+    details: str # JSON string of the full packet data
+    status: str = "New"
+```
+
+**الملف:** `backend/app/services/alert_system.py`
+
+```python
+# backend/app/services/alert_system.py
+from backend.app.models.schemas import Alert
+import time
+
+class AlertSystem:
+    def __init__(self):
+        # يمكن تهيئة نظام إرسال الإشعارات (مثل SMTP, Slack, Telegram) هنا
+        print("Alert System Initialized.")
+
+    def send_alert(self, alert: Alert):
+        """إرسال تنبيه عبر البريد الإلكتروني أو نظام المراسلة"""
+        print("="*50)
+        print(f"!!! ALERT DETECTED !!! at {time.ctime(alert.timestamp)}")
+        print(f"Threat Type: {alert.threat_type}")
+        print(f"Severity: {alert.severity}")
+        print(f"Source: {alert.source_ip} -> Destination: {alert.destination_ip}")
+        print(f"Details: {alert.details[:100]}...")
+        print("="*50)
+        # في بيئة الإنتاج، سيتم إرسال بريد إلكتروني أو رسالة Slack هنا
+        # مثال: send_email(alert)
+        # مثال: send_slack_message(alert)
+        pass
+```
+
+**الملف:** `backend/app/services/threat_db.py`
+
+```python
+# backend/app/services/threat_db.py
+from backend.app.models.schemas import Alert
+from typing import List, Dict
+from collections import defaultdict
+import time
+
+# قاعدة بيانات بسيطة في الذاكرة لغرض المثال
+class ThreatDatabase:
+    def __init__(self):
+        self.alerts: List[Alert] = []
+        print("Threat Database (In-Memory) Initialized.")
+
+    def save_alert(self, alert: Alert):
+        """حفظ تنبيه جديد في قاعدة البيانات"""
+        self.alerts.append(alert)
+        print(f"Alert saved to DB: {alert.threat_type} from {alert.source_ip}")
+
+    def get_alerts(self, limit: int = 100) -> List[Dict]:
+        """جلب آخر التنبيهات"""
+        # تحويل كائنات Pydantic إلى قواميس
+        return [alert.model_dump() for alert in self.alerts[-limit:][::-1]]
+
+    def get_stats(self) -> Dict:
+        """جلب إحصائيات ملخصة"""
+        stats = defaultdict(int)
+        for alert in self.alerts:
+            stats['total_alerts'] += 1
+            stats[f"threat_type_{alert.threat_type.lower().replace(' ', '_')}"] += 1
+            stats[f"severity_{alert.severity.lower()}"] += 1
+        
+        # إحصائيات الوقت
+        if self.alerts:
+            stats['first_alert_time'] = self.alerts[0].timestamp
+            stats['last_alert_time'] = self.alerts[-1].timestamp
+            
+        return dict(stats)
+```
+
+**الملف:** `backend/requirements.txt`
+
+```text
+fastapi
+uvicorn
+pydantic
+scapy
+pandas
+scikit-learn
+tensorflow
+numpy
+joblib
+python-multipart # لـ FastAPI
+```
+
+#### المرحلة 5: لوحة التحكم (React)
+
+**التقنية:** React, Tailwind CSS
+
+**الملف:** `frontend/src/App.jsx`
+
+```jsx
+// frontend/src/App.jsx
+import React from 'react';
+import { BrowserRouter as Router, Route, Routes } from 'react-router-dom';
+import Layout from './components/Layout';
+import Dashboard from './components/Dashboard';
+import Alerts from './components/Alerts';
+import TrafficMonitor from './components/TrafficMonitor';
+import Settings from './pages/Settings';
+
+function App() {
+  return (
+    <Router>
+      <Layout>
+        <Routes>
+          <Route path="/" element={<Dashboard />} />
+          <Route path="/alerts" element={<Alerts />} />
+          <Route path="/monitor" element={<TrafficMonitor />} />
+          <Route path="/settings" element={<Settings />} />
+        </Routes>
+      </Layout>
+    </Router>
+  );
+}
+
+export default App;
+```
+
+**الملف:** `frontend/src/components/Layout.jsx`
+
+```jsx
+// frontend/src/components/Layout.jsx
+import React from 'react';
+import { Link } from 'react-router-dom';
+
+const Layout = ({ children }) => {
+  return (
+    <div className="min-h-screen bg-gray-100">
+      <nav className="bg-white shadow-md">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="flex justify-between h-16">
+            <div className="flex">
+              <div className="flex-shrink-0 flex items-center">
+                <span className="text-2xl font-bold text-indigo-600">AI IDS/IPS</span>
+              </div>
+              <div className="hidden sm:ml-6 sm:flex sm:space-x-8">
+                <Link to="/" className="border-indigo-500 text-gray-900 inline-flex items-center px-1 pt-1 border-b-2 text-sm font-medium">
+                  Dashboard
+                </Link>
+                <Link to="/alerts" className="border-transparent text-gray-500 hover:border-gray-300 hover:text-gray-700 inline-flex items-center px-1 pt-1 border-b-2 text-sm font-medium">
+                  Alerts
+                </Link>
+                <Link to="/monitor" className="border-transparent text-gray-500 hover:border-gray-300 hover:text-gray-700 inline-flex items-center px-1 pt-1 border-b-2 text-sm font-medium">
+                  Traffic Monitor
+                </Link>
+                <Link to="/settings" className="border-transparent text-gray-500 hover:border-gray-300 hover:text-gray-700 inline-flex items-center px-1 pt-1 border-b-2 text-sm font-medium">
+                  Settings
+                </Link>
+              </div>
+            </div>
+          </div>
+        </div>
+      </nav>
+
+      <main>
+        <div className="max-w-7xl mx-auto py-6 sm:px-6 lg:px-8">
+          {children}
+        </div>
+      </main>
+    </div>
+  );
+};
+
+export default Layout;
+```
+
+**الملف:** `frontend/src/components/Dashboard.jsx`
+
+```jsx
+// frontend/src/components/Dashboard.jsx
+import React, { useState, useEffect } from 'react';
+import axios from 'axios';
+
+const API_URL = 'http://localhost:8000/api/v1';
+
+const StatCard = ({ title, value, color }) => (
+  <div className={`bg-white overflow-hidden shadow rounded-lg border-l-4 ${color}`}>
+    <div className="px-4 py-5 sm:p-6">
+      <dl>
+        <dt className="text-sm font-medium text-gray-500 truncate">{title}</dt>
+        <dd className="mt-1 text-3xl font-semibold text-gray-900">{value}</dd>
+      </dl>
+    </div>
+  </div>
+);
+
+const Dashboard = () => {
+  const [stats, setStats] = useState({});
+  const [loading, setLoading] = useState(true);
+  const [captureStatus, setCaptureStatus] = useState('');
+
+  const fetchStats = async () => {
+    try {
+      const response = await axios.get(`${API_URL}/stats`);
+      setStats(response.data);
+    } catch (error) {
+      console.error("Error fetching stats:", error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const startCapture = async () => {
+    setCaptureStatus('Starting capture...');
+    try {
+      const response = await axios.post(`${API_URL}/capture`, null, { params: { capture_time: 10 } });
+      setCaptureStatus(response.data.message);
+      // تحديث الإحصائيات بعد انتهاء الالتقاط (بعد 10 ثواني + وقت المعالجة)
+      setTimeout(fetchStats, 12000); 
+    } catch (error) {
+      setCaptureStatus('Error starting capture.');
+      console.error("Error starting capture:", error);
+    }
+  };
+
+  useEffect(() => {
+    fetchStats();
+    const interval = setInterval(fetchStats, 5000); // تحديث كل 5 ثواني
+    return () => clearInterval(interval);
+  }, []);
+
+  if (loading) return <div className="text-center">Loading...</div>;
+
+  return (
+    <div>
+      <h1 className="text-3xl font-bold leading-tight text-gray-900 mb-6">System Dashboard</h1>
+      
+      <div className="mb-6">
+        <button 
+          onClick={startCapture} 
+          className="px-4 py-2 bg-green-600 text-white font-semibold rounded-md shadow-md hover:bg-green-700 transition duration-150"
+        >
+          Start Packet Capture (10s)
+        </button>
+        <p className="mt-2 text-sm text-gray-600">{captureStatus}</p>
+      </div>
+
+      <div className="grid grid-cols-1 gap-5 sm:grid-cols-3">
+        <StatCard title="Total Alerts" value={stats.total_alerts || 0} color="border-red-500" />
+        <StatCard title="High Severity" value={stats.severity_high || 0} color="border-yellow-500" />
+        <StatCard title="Medium Severity" value={stats.severity_medium || 0} color="border-orange-500" />
+      </div>
+
+      <div className="mt-8">
+        <h2 className="text-2xl font-semibold text-gray-900 mb-4">Threat Type Distribution</h2>
+        <div className="bg-white shadow overflow-hidden rounded-lg p-6">
+          {Object.keys(stats).filter(key => key.startsWith('threat_type_')).map(key => (
+            <div key={key} className="flex justify-between py-2 border-b last:border-b-0">
+              <span className="text-gray-600 capitalize">{key.replace('threat_type_', '').replace('_', ' ')}</span>
+              <span className="font-semibold text-gray-900">{stats[key]}</span>
+            </div>
+          ))}
+          {Object.keys(stats).filter(key => key.startsWith('threat_type_')).length === 0 && (
+            <p className="text-gray-500">No threat data available.</p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default Dashboard;
+```
+
+**الملف:** `frontend/src/components/Alerts.jsx`
+
+```jsx
+// frontend/src/components/Alerts.jsx
+import React, { useState, useEffect } from 'react';
+import axios from 'axios';
+
+const API_URL = 'http://localhost:8000/api/v1';
+
+const Alerts = () => {
+  const [alerts, setAlerts] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  const fetchAlerts = async () => {
+    try {
+      const response = await axios.get(`${API_URL}/alerts`);
+      setAlerts(response.data);
+    } catch (error) {
+      console.error("Error fetching alerts:", error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchAlerts();
+    const interval = setInterval(fetchAlerts, 5000); // تحديث كل 5 ثواني
+    return () => clearInterval(interval);
+  }, []);
+
+  if (loading) return <div className="text-center">Loading...</div>;
+
+  return (
+    <div>
+      <h1 className="text-3xl font-bold leading-tight text-gray-900 mb-6">System Alerts</h1>
+      
+      <div className="flex flex-col">
+        <div className="-my-2 overflow-x-auto sm:-mx-6 lg:-mx-8">
+          <div className="py-2 align-middle inline-block min-w-full sm:px-6 lg:px-8">
+            <div className="shadow overflow-hidden border-b border-gray-200 sm:rounded-lg">
+              <table className="min-w-full divide-y divide-gray-200">
+                <thead className="bg-gray-50">
+                  <tr>
+                    <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+                      Timestamp
+                    </th>
+                    <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+                      Threat Type
+                    </th>
+                    <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+                      Severity
+                    </th>
+                    <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+                      Source IP
+                    </th>
+                    <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+                      Destination IP
+                    </th>
+                    <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">
+                      Status
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="bg-white divide-y divide-gray-200">
+                  {alerts.map((alert, index) => (
+                    <tr key={index}>
+                      <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                        {new Date(alert.timestamp * 1000).toLocaleString()}
+                      </td>
+                      <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
+                        {alert.threat_type}
+                      </td>
+                      <td className="px-6 py-4 whitespace-nowrap">
+                        <span className={`px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${
+                          alert.severity === 'High' ? 'bg-red-100 text-red-800' : 
+                          alert.severity === 'Medium' ? 'bg-yellow-100 text-yellow-800' : 
+                          'bg-green-100 text-green-800'
+                        }`}>
+                          {alert.severity}
+                        </span>
+                      </td>
+                      <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                        {alert.source_ip}
+                      </td>
+                      <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                        {alert.destination_ip}
+                      </td>
+                      <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
+                        {alert.status}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+      {alerts.length === 0 && <p className="mt-4 text-center text-gray-500">No alerts found.</p>}
+    </div>
+  );
+};
+
+export default Alerts;
+```
+
+**الملف:** `frontend/src/components/TrafficMonitor.jsx`
+
+```jsx
+// frontend/src/components/TrafficMonitor.jsx
+import React from 'react';
+
+const TrafficMonitor = () => {
+  return (
+    <div>
+      <h1 className="text-3xl font-bold leading-tight text-gray-900 mb-6">Real-time Traffic Monitor</h1>
+      <div className="bg-white shadow overflow-hidden rounded-lg p-6">
+        <p className="text-gray-600">
+          This section would typically display real-time network traffic data,
+          such as packets per second, protocol distribution, and a live feed of captured packets.
+          <br/>
+          **Implementation Note:** A WebSocket connection to the FastAPI backend (`/ws/traffic`)
+          would be required here to stream live packet data for a true real-time monitor.
+        </p>
+        
+        <div className="mt-4 p-4 bg-gray-50 border border-gray-200 rounded-md">
+          <h3 className="text-lg font-semibold mb-2">Live Feed Placeholder</h3>
+          <ul className="space-y-1 text-sm text-gray-700">
+            <li>[10:00:01] TCP 192.168.1.10 -> 8.8.8.8 (Benign)</li>
+            <li>[10:00:02] UDP 10.0.0.5 -> 192.168.1.1 (Benign)</li>
+            <li>[10:00:03] **ALERT:** SYN Flood from 172.217.0.1 (High)</li>
+            <li>[10:00:04] TCP 192.168.1.10 -> 8.8.8.8 (Benign)</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default TrafficMonitor;
+```
+
+**الملف:** `frontend/src/pages/Settings.jsx`
+
+```jsx
+// frontend/src/pages/Settings.jsx
+import React from 'react';
+
+const Settings = () => {
+  return (
+    <div>
+      <h1 className="text-3xl font-bold leading-tight text-gray-900 mb-6">System Settings</h1>
+      <div className="bg-white shadow overflow-hidden rounded-lg p-6">
+        <h2 className="text-xl font-semibold mb-4">Detection Engine Configuration</h2>
+        <div className="space-y-4">
+          <div>
+            <label htmlFor="interface" className="block text-sm font-medium text-gray-700">
+              Network Interface for Capture
+            </label>
+            <input
+              type="text"
+              id="interface"
+              defaultValue="eth0"
+              className="mt-1 block w-full border border-gray-300 rounded-md shadow-sm p-2"
+            />
+            <p className="mt-2 text-sm text-gray-500">
+              The network interface (e.g., eth0, wlan0, lo) to monitor for packets.
+            </p>
+          </div>
+          <div>
+            <label htmlFor="model" className="block text-sm font-medium text-gray-700">
+              Active ML Model
+            </label>
+            <select
+              id="model"
+              className="mt-1 block w-full border border-gray-300 rounded-md shadow-sm p-2"
+            >
+              <option>Deep Neural Network (DNN)</option>
+              <option>Random Forest (Fallback)</option>
+            </select>
+          </div>
+          <button
+            className="px-4 py-2 bg-indigo-600 text-white font-semibold rounded-md shadow-md hover:bg-indigo-700 transition duration-150"
+          >
+            Save Settings
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default Settings;
+```
+
+**الملف:** `frontend/package.json` (للتشغيل المحلي)
+
+```json
+{
+  "name": "ai-ids-ips-frontend",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "axios": "^1.6.8",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "react-router-dom": "^6.23.0"
+  },
+  "devDependencies": {
+    "@types/react": "^18.2.66",
+    "@types/react-dom": "^18.2.22",
+    "@vitejs/plugin-react": "^4.2.1",
+    "autoprefixer": "^10.4.19",
+    "eslint": "^8.57.0",
+    "eslint-plugin-react": "^7.34.1",
+    "eslint-plugin-react-hooks": "^4.6.0",
+    "eslint-plugin-react-refresh": "^0.4.6",
+    "postcss": "^8.4.38",
+    "tailwindcss": "^3.4.3",
+    "vite": "^5.2.0"
+  }
+}
+```
+
+#### المرحلة 6: التكامل والاختبار والنشر (Docker)
+
+**الملف:** `docker-compose.yml`
+
+```yaml
+version: '3.8'
+
+services:
+  mongodb:
+    image: mongo:latest
+    container_name: mongodb
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodb_data:/data/db
+    restart: always
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: ids-ips-backend
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+      - ./ml_models:/app/ml_models # لضمان وصول النموذج والـ scaler
+      - ./data:/app/data # لضمان وصول ملفات البيانات
+    depends_on:
+      - mongodb
+    # يجب تشغيل هذا بامتيازات الجذر للوصول إلى واجهة الشبكة (Scapy)
+    cap_add:
+      - NET_ADMIN
+    environment:
+      # متغيرات البيئة لـ FastAPI
+      MONGO_URI: mongodb://mongodb:27017/ids_ips_db
+      INTERFACE: eth0 # الواجهة التي سيتم المراقبة عليها داخل الحاوية
+    restart: always
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: ids-ips-frontend
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules # لتجنب الكتابة فوق node_modules
+    depends_on:
+      - backend
+    restart: always
+
+volumes:
+  mongodb_data:
+```
+
+**الملف:** `backend/Dockerfile`
+
+```dockerfile
+# backend/Dockerfile
+# استخدام صورة Python أساسية مع حزمة Scapy
+FROM python:3.11-slim
+
+# تثبيت الحزم اللازمة لـ Scapy (libpcap)
+RUN apt-get update && apt-get install -y \
+    libpcap-dev \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# نسخ ملف المتطلبات وتثبيتها
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# نسخ باقي ملفات التطبيق
+COPY app/ app/
+
+# إضافة ملفات البيانات والنماذج (يجب أن تكون موجودة)
+# سيتم ربطها عبر volumes في docker-compose
+# COPY data/ data/
+# COPY ml_models/ ml_models/
+
+# الأمر الافتراضي لتشغيل الخادم
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+```
+
+**الملف:** `frontend/Dockerfile`
+
+```dockerfile
+# frontend/Dockerfile
+FROM node:20-alpine as build
+
+WORKDIR /app
+
+COPY package.json .
+COPY package-lock.json .
+RUN npm install
+
+COPY . .
+
+RUN npm run build
+
+# مرحلة التشغيل
+FROM nginx:alpine
+COPY --from=build /app/dist /usr/share/nginx/html
+EXPOSE 80
+CMD ["nginx", "-g", "daemon off;"]
+```
+
+**الملف:** `README.md` (للمشروع الرئيسي)
+
+```markdown
+# AI-Based IDS/IPS System
+
+نظام كشف ومنع التسلل (IDS/IPS) المعتمد على الذكاء الاصطناعي.
+
+## 🌟 المميزات
+
+*   **كشف متقدم:** يستخدم نماذج تعلم عميق (DNN) لكشف الهجمات المعروفة وغير المعروفة.
+*   **معالجة في الوقت الحقيقي:** يلتقط ويحلل حزم الشبكة باستخدام Scapy و FastAPI.
+*   **واجهة مستخدم حديثة:** لوحة تحكم تفاعلية مبنية باستخدام React و Tailwind CSS.
+*   **قابلية التوسع:** بنية Microservices مع Docker و Docker Compose.
+
+## 🏗️ البنية المعمارية
+
+يتكون النظام من المكونات الرئيسية التالية:
+
+1.  **الواجهة الخلفية (Backend):** مبنية بـ **FastAPI**، وتتضمن خدمات التقاط الحزم، المعالجة المسبقة، ومحرك الكشف (ML/DL).
+2.  **محرك الكشف (Detection Engine):** يستخدم **TensorFlow/Keras** لتدريب ونشر نموذج DNN.
+3.  **قاعدة البيانات (Database):** **MongoDB** لتخزين التنبيهات والإحصائيات.
+4.  **الواجهة الأمامية (Frontend):** لوحة تحكم مبنية بـ **React** و **Tailwind CSS** لعرض الإحصائيات والتنبيهات.
+
+## 🚀 كيفية التشغيل
+
+### المتطلبات
+
+*   Docker و Docker Compose
+*   Python 3.x (للتدريب الأولي)
+*   Node.js و npm (لتطوير الواجهة الأمامية)
+
+### 1\. الإعداد الأولي (تدريب النموذج)
+
+للتشغيل الكامل، يجب تدريب النموذج أولاً.
+
+1.  **إنشاء هيكل الملفات:**
+    ```bash
+    mkdir -p data/raw ml_models
+    # ضع ملف بيانات التدريب (مثل cicids2017_sample.csv) في data/raw/
+    ```
+2.  **تثبيت المتطلبات (خارج Docker):**
+    ```bash
+    cd backend
+    pip install -r requirements.txt
+    ```
+3.  **تشغيل سكريبت التدريب:**
+    *   **ملاحظة:** يجب تعديل مسار ملف البيانات في `backend/app/services/detection_engine.py` و `backend/app/services/preprocessing.py` ليتناسب مع ملف البيانات الفعلي لديك.
+    *   يمكنك تشغيل جزء التدريب يدويًا في بيئة Python:
+        ```python
+        from backend.app.services.detection_engine import DetectionEngine
+        engine = DetectionEngine()
+        # تأكد من وجود ملف cicids2017_sample.csv في data/raw/
+        engine.train_model(data_path='../data/raw/cicids2017_sample.csv') 
+        ```
+    *   سيتم حفظ النموذج (`trained_model.h5`) والـ Scaler (`scaler.pkl`) في مجلد `ml_models/`.
+
+### 2\. التشغيل باستخدام Docker Compose
+
+بعد تدريب النموذج، يمكنك تشغيل النظام بالكامل:
+
+1.  **العودة إلى الجذر:**
+    ```bash
+    cd .. # العودة إلى ai-ids-ips-system/
+    ```
+2.  **تشغيل الحاويات:**
+    ```bash
+    sudo docker-compose up --build -d
+    ```
+    *   **ملاحظة:** يتطلب `sudo` بسبب الحاجة إلى امتيازات `NET_ADMIN` لـ Scapy.
+
+### 3\. الوصول إلى النظام
+
+*   **الواجهة الخلفية (FastAPI):** `http://localhost:8000`
+*   **لوحة التحكم (React):** `http://localhost:3000`
+
+### 4\. اختبار النظام
+
+1.  افتح لوحة التحكم على `http://localhost:3000`.
+2.  انقر على زر **"Start Packet Capture"** في لوحة التحكم.
+3.  راقب قسم **Alerts** و **Dashboard** لرؤية التنبيهات والإحصائيات المحدثة.
+
+---
+**ملاحظة هامة:** هذا المشروع هو نموذج أولي (Proof of Concept). في بيئة الإنتاج الحقيقية، يجب استخدام مكتبات التقاط حزم أكثر كفاءة (مثل DPDK) وتدريب النماذج على مجموعات بيانات أكبر وأكثر تنوعًا.
+```

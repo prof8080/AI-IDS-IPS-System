@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+pydantic
+scapy
+pandas
+scikit-learn
+tensorflow
+numpy
+joblib
+python-multipart # لـ FastAPI

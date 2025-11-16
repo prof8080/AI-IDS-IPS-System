@@ -1,0 +1,50 @@
+version: '3.8'
+
+services:
+  mongodb:
+    image: mongo:latest
+    container_name: mongodb
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodb_data:/data/db
+    restart: always
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: ids-ips-backend
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+      - ./ml_models:/app/ml_models # لضمان وصول النموذج والـ scaler
+      - ./data:/app/data # لضمان وصول ملفات البيانات
+    depends_on:
+      - mongodb
+    # يجب تشغيل هذا بامتيازات الجذر للوصول إلى واجهة الشبكة (Scapy)
+    cap_add:
+      - NET_ADMIN
+    environment:
+      # متغيرات البيئة لـ FastAPI
+      MONGO_URI: mongodb://mongodb:27017/ids_ips_db
+      INTERFACE: eth0 # الواجهة التي سيتم المراقبة عليها داخل الحاوية
+    restart: always
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: ids-ips-frontend
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules # لتجنب الكتابة فوق node_modules
+    depends_on:
+      - backend
+    restart: always
+
+volumes:
+  mongodb_data:
